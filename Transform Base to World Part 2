@@ -1,0 +1,58 @@
+# Only run if the tag board or robot base moves
+import numpy as np
+
+
+# Known Tag Centers in world Coordinates from apriltags
+tag_centers_mm = {
+    0: (290.5,   42.6,  -81.2),
+    1: (443.4,   47.5,  -78.5),
+    3: (292.6, -117.7,  -81.3)
+}
+
+# Convert to meters
+p_world = np.array([tag_centers_mm[i]
+                   for i in sorted(tag_centers_mm.keys())]) / 1000.0
+
+# Corresponding Robot TCP Positions in BASE Frame in meters
+p_base = np.array([
+    [0.290,  0.043, -0.081],   # Robot TCP when touching Tag 0
+    [0.443,  0.048, -0.079],   # Robot TCP when touching Tag 1
+    [0.293, -0.118, -0.081]    # Robot TCP when touching Tag 3
+])
+
+# Compute Rigid Transform World to Base
+
+
+def rigid_transform_3D(A, B):
+    # Compute rigid transform from A to B both Nx3 arrays
+    # Returns rotation R and translation t.
+    assert A.shape == B.shape
+    centroid_A = np.mean(A, axis=0)
+    centroid_B = np.mean(B, axis=0)
+
+    AA = A - centroid_A
+    BB = B - centroid_B
+
+    H = AA.T @ BB
+    U, S, Vt = np.linalg.svd(H)
+    R = Vt.T @ U.T
+
+    if np.linalg.det(R) < 0:
+        Vt[2, :] *= -1
+        R = Vt.T @ U.T
+
+    t = centroid_B.T - R @ centroid_A.T
+    return R, t
+
+
+R, t = rigid_transform_3D(p_world, p_base)
+
+# Build 4×4 transform
+T_B_W = np.eye(4)
+T_B_W[:3, :3] = R
+T_B_W[:3, 3] = t
+
+np.save("T_B_W.npy", T_B_W)
+print("Saved T_B_W.npy\n")
+print("T_B_W (world → base):")
+print(np.array_str(T_B_W, precision=4, suppress_small=True))

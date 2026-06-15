@@ -1,0 +1,118 @@
+# Runvery time the camera moves
+import cv2
+import numpy as np
+import pyzed.sl as sl
+from pupil_apriltags import Detector
+
+# Define known tag centers from world to robot base frame (mm)
+tag_centers_mm = {
+    0: (290.5,   42.6,  -81.2),
+    1: (443.4,   47.5,  -78.5),
+    2: (611.1,   49.3,  -74.4),
+    4: (613.0, -132.9,  -71.0),
+    5: (453.9, -126.1,  -78.2),
+    3: (292.6, -117.7,  -81.3),
+}
+
+TAG_SIZE_M = 0.060  # 60mm
+
+# Initialize zed and intrinsics
+zed = sl.Camera()
+init = sl.InitParameters()
+init.camera_resolution = sl.RESOLUTION.HD720
+init.depth_mode = sl.DEPTH_MODE.PERFORMANCE
+init.coordinate_units = sl.UNIT.METER
+if zed.open(init) != sl.ERROR_CODE.SUCCESS:
+    raise RuntimeError("Failed to open ZED")
+
+cam_info = zed.get_camera_information()
+calib = cam_info.camera_configuration.calibration_parameters
+fx, fy = calib.left_cam.fx, calib.left_cam.fy
+cx, cy = calib.left_cam.cx, calib.left_cam.cy
+K = np.array([[fx, 0, cx],
+              [0, fy, cy],
+              [0,  0,  1]], dtype=np.float64)
+dist = np.array(calib.left_cam.disto, dtype=np.float64).reshape(-1, 1)
+
+
+# Capture one frame and detect tags plus pose estimation
+runtime = sl.RuntimeParameters()
+img = sl.Mat()
+if zed.grab(runtime) != sl.ERROR_CODE.SUCCESS:
+    raise RuntimeError("ZED grab failed")
+zed.retrieve_image(img, sl.VIEW.LEFT)
+gray = cv2.cvtColor(img.get_data(), cv2.COLOR_BGRA2GRAY)
+
+detector = Detector(
+    families="tag36h11",
+    nthreads=4,
+    quad_decimate=1.0,
+    refine_edges=True,
+    decode_sharpening=0.25
+)
+detections = detector.detect(
+    gray, estimate_tag_pose=True,
+    camera_params=[fx, fy, cx, cy],
+    tag_size=TAG_SIZE_M
+)
+print(f"Detected {len(detections)} tags")
+
+# Find camera frame tag origins and world frame centers
+obj_pts = []   # world 3D points
+cam_pts = []   # camera 3D points
+
+for d in detections:
+    tid = int(d.tag_id)
+    if tid not in tag_centers_mm:
+        continue
+    # d.pose_R and d.pose_t give tag pose in camera frame
+    R_c_t = np.array(d.pose_R)
+    t_c_t = np.array(d.pose_t).reshape(3)
+    # tag origin in camera frame center
+    cam_pts.append(t_c_t)
+    # corresponding point in world frame
+    obj_pts.append(np.array(tag_centers_mm[tid]) / 1000.0)
+
+obj_pts = np.array(obj_pts)
+cam_pts = np.array(cam_pts)
+
+if len(obj_pts) < 4:
+    raise RuntimeError("Need at least 4 known tags for reliable calibration")
+
+# Compute rigid transform camera to world
+def rigid_transform_3D(A, B):
+    # Return R, t that best aligns A to B
+    assert A.shape == B.shape
+    centroid_A = np.mean(A, axis=0)
+    centroid_B = np.mean(B, axis=0)
+    AA = A - centroid_A
+    BB = B - centroid_B
+    H = AA.T @ BB
+    U, S, Vt = np.linalg.svd(H)
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:
+        Vt[2, :] *= -1
+        R = Vt.T @ U.T
+    t = centroid_B.T - R @ centroid_A.T
+    return R, t
+
+
+R, t = rigid_transform_3D(cam_pts, obj_pts)
+
+T_W_C = np.eye(4)
+T_W_C[:3, :3] = R
+T_W_C[:3, 3] = t
+
+np.save("T_W_C.npy", T_W_C)
+print("Saved refined T_W_C.npy")
+
+print("\nT_W_C (camera to world):")
+print(np.array_str(T_W_C, precision=4, suppress_small=True))
+
+# Print alignment quality
+err = np.linalg.norm((R @ cam_pts.T + t.reshape(3, 1)).T - obj_pts, axis=1)
+rms = np.sqrt(np.mean(err**2)) * 1000.0  # mm
+print(f"\nAlignment RMS: {rms:.2f} mm")
+
+zed.close()
+print("Done.")

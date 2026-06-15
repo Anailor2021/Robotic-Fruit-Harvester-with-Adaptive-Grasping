@@ -1,0 +1,316 @@
+import cv2
+import numpy as np
+import time
+import json
+import os
+import serial
+import threading
+import re
+import pyzed.sl as sl
+from ultralytics import YOLO
+from xarm.wrapper import XArmAPI
+
+# Settings
+ROBOT_IP = "192.168.1.221"
+DRY_RUN = False
+GRIP_OPEN = 850
+GRIP_CLOSE_START = 850
+GRIP_CLOSE_END = 0
+FORCE_THRESHOLD = 150
+CLOSE_STEP = 15
+APPROACH_Z = 120
+RETRACT_Z = 120
+FIXED_PICK_Z = -65
+SPEED = 100
+ACC = 500
+TCP_RPY = [180.0, 0.0, 0.0]
+PLACE_POS_MM = np.array([489.5, 344.5, 33.8])
+OFFSET_X_MM = 11.0
+OFFSET_Y_MM = 0
+ROI_FILE = "roi.json"
+
+# Serial port settings
+PORT = "COM3"
+BAUD = 115200
+
+# Transforms
+T_B_C = np.load("T_B_C.npy")
+
+
+def dehom(v4):
+    return v4[:3] / v4[3]
+
+
+def c2b(pC):
+    return dehom(T_B_C @ np.array([*pC, 1.0])) * 1000.0
+
+# Arm Settings
+def connect_arm():
+    arm = XArmAPI(ROBOT_IP)
+    arm.clean_error()
+    arm.motion_enable(True)
+    arm.set_mode(0)
+    arm.set_state(0)
+    time.sleep(0.5)
+    return arm
+
+
+def move_lin_mm(arm, xyz, rpy=TCP_RPY, speed=SPEED, acc=ACC):
+    x, y, z = xyz
+    rx, ry, rz = rpy
+    arm.set_position(
+        x=float(x), y=float(y), z=float(z),
+        roll=float(rx), pitch=float(ry), yaw=float(rz),
+        speed=float(speed), mvacc=float(acc), wait=True
+    )
+
+
+def gripper(arm, pos):
+    arm.set_gripper_position(pos, wait=True)
+
+
+# FSR sensor readings
+_fsr1 = 0
+_fsr2 = 0
+_fsr_lock = threading.Lock()
+_reader_running = False
+
+
+def fsr_reader(ser):
+    global _fsr1, _fsr2, _reader_running
+    fsr1_re = re.compile(r"fsr1\D*(\d+)", re.IGNORECASE)
+    fsr2_re = re.compile(r"fsr2\D*(\d+)", re.IGNORECASE)
+    while _reader_running:
+        try:
+            line = ser.readline().decode(errors="ignore").strip()
+        except Exception:
+            continue
+        if not line:
+            continue
+        m1 = fsr1_re.search(line)
+        m2 = fsr2_re.search(line)
+        with _fsr_lock:
+            if m1:
+                try:
+                    _fsr1 = int(m1.group(1))
+                except ValueError:
+                    pass
+            if m2:
+                try:
+                    _fsr2 = int(m2.group(1))
+                except ValueError:
+                    pass
+
+
+def start_fsr_reader():
+    try:
+        ser = serial.Serial(PORT, BAUD, timeout=1)
+        time.sleep(2)
+        print(f"Connected to ESP32 on {PORT}")
+    except serial.SerialException:
+        print(f"Could not open port {PORT}")
+        return None
+    global _reader_running
+    _reader_running = True
+    thread = threading.Thread(target=fsr_reader, args=(ser,), daemon=True)
+    thread.start()
+    return ser
+
+
+def stop_fsr_reader(ser):
+    global _reader_running
+    _reader_running = False
+    if ser and ser.is_open:
+        ser.close()
+
+
+def get_fsr_values():
+    with _fsr_lock:
+        return _fsr1, _fsr2
+
+# Gripper control
+def close_until_force(arm):
+    pos = GRIP_CLOSE_START
+    print("Closing gripper with FSR feedback...")
+    while pos > GRIP_CLOSE_END:
+        fsr1, fsr2 = get_fsr_values()
+        print(f"Position={pos} | FSR1={fsr1} | FSR2={fsr2}")
+        if fsr1 >= FORCE_THRESHOLD or fsr2 >= FORCE_THRESHOLD:
+            print("Force threshold reached. Stopping gripper.")
+            break
+        pos -= CLOSE_STEP
+        gripper(arm, pos)
+        time.sleep(0.1)
+    print("Gripper stop complete.\n")
+
+# ROI handling
+def load_roi(default=(250, 150, 640, 400)):
+    if os.path.exists(ROI_FILE):
+        try:
+            with open(ROI_FILE, "r") as f:
+                d = json.load(f)
+                return d["x"], d["y"], d["w"], d["h"]
+        except Exception:
+            pass
+    return default
+
+
+def save_roi(x, y, w, h):
+    with open(ROI_FILE, "w") as f:
+        json.dump({"x": x, "y": y, "w": w, "h": h})
+    print(f"ROI saved: (x={x}, y={y}, w={w}, h={h})")
+
+
+# Camera YOLO initialization
+zed = sl.Camera()
+init = sl.InitParameters()
+init.camera_resolution = sl.RESOLUTION.HD720
+init.depth_mode = sl.DEPTH_MODE.PERFORMANCE
+init.coordinate_units = sl.UNIT.METER
+if zed.open(init) != sl.ERROR_CODE.SUCCESS:
+    raise SystemExit("Failed to open ZED camera")
+
+runtime = sl.RuntimeParameters()
+img, depth = sl.Mat(), sl.Mat()
+arm = connect_arm() if not DRY_RUN else None
+model = YOLO("yolov8l-worldv2.pt")
+roi_x, roi_y, roi_w, roi_h = load_roi()
+ser = start_fsr_reader()
+
+# Attempt fruit filter
+ALLOWED_FRUITS = {"apple", "orange", "strawberry"}
+
+# main loop
+print("""
+Controls:
+  P - Pick & Place Chain (3 fruits)
+  Q - Quit
+  R - Toggle ROI visibility
+  F - Save ROI
+  W/A/S/D - Move ROI
+  +/- - Zoom ROI
+  1–6 - Offset tuning
+""")
+
+roi_visible = True
+move_step, zoom_step = 10, 20
+
+try:
+    while True:
+        if zed.grab(runtime) != sl.ERROR_CODE.SUCCESS:
+            continue
+        zed.retrieve_image(img, sl.VIEW.LEFT)
+        zed.retrieve_measure(depth, sl.MEASURE.DEPTH)
+
+        frame = img.get_data()[:, :, :3]
+        frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        x1, y1, x2, y2 = roi_x, roi_y, roi_x + roi_w, roi_y + roi_h
+        roi_frame = frame[y1:y2, x1:x2]
+
+        results = model(roi_frame, verbose=False)
+        names = model.names
+        boxes = results[0].boxes
+
+        fruit_boxes = []
+        for box, cls_id in zip(boxes.xywh.cpu().numpy(), boxes.cls.cpu().numpy().astype(int)):
+            label = names.get(cls_id, "").lower()
+            if label in ALLOWED_FRUITS:
+                fruit_boxes.append(box)
+
+        annotated = results[0].plot()
+        frame[y1:y2, x1:x2] = annotated
+
+        if roi_visible:
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 255), 2)
+        cv2.imshow("ZED Fruit Detection", frame)
+
+        key = cv2.waitKey(10) & 0xFF
+        if key == ord('q'):
+            break
+        elif key == ord('r'):
+            roi_visible = not roi_visible
+        elif key == ord('f'):
+            save_roi(roi_x, roi_y, roi_w, roi_h)
+        elif key == ord('w'):
+            roi_y = max(roi_y - move_step, 0)
+        elif key == ord('s'):
+            roi_y = min(roi_y + move_step, frame.shape[0] - roi_h)
+        elif key == ord('a'):
+            roi_x = max(roi_x - move_step, 0)
+        elif key == ord('d'):
+            roi_x = min(roi_x + move_step, frame.shape[1] - roi_w)
+        elif key in [ord('+'), ord('=')]:
+            roi_w -= zoom_step
+            roi_h -= zoom_step
+        elif key in [ord('-'), ord('_')]:
+            roi_w += zoom_step
+            roi_h += zoom_step
+        elif key == ord('1'):
+            OFFSET_X_MM += 0.5
+        elif key == ord('2'):
+            OFFSET_X_MM -= 0.5
+        elif key == ord('3'):
+            OFFSET_Y_MM += 0.5
+        elif key == ord('4'):
+            OFFSET_Y_MM -= 0.5
+        elif key == ord('5'):
+            FIXED_PICK_Z += 0.5
+        elif key == ord('6'):
+            FIXED_PICK_Z -= 0.5
+
+        elif key == ord('p'):
+            if not fruit_boxes:
+                print("No fruit detected.")
+                continue
+
+            targets = sorted(fruit_boxes, key=lambda b: -(b[2]*b[3]))[:3]
+
+            for i, box in enumerate(targets, 1):
+                cx, cy, w, h = box
+                cx += roi_x
+                cy += roi_y
+                print(f"Fruit {i}/{len(targets)} at ({cx:.1f}, {cy:.1f})")
+
+                depth_val = depth.get_value(int(cx), int(cy))[1]
+                if np.isnan(depth_val):
+                    print("Invalid depth; skipping.")
+                    continue
+
+                cam = zed.get_camera_information().camera_configuration.calibration_parameters.left_cam
+                fx, fy, cx0, cy0 = cam.fx, cam.fy, cam.cx, cam.cy
+                X = (cx - cx0) * depth_val / fx
+                Y = (cy - cy0) * depth_val / fy
+                Z = depth_val
+                pC = np.array([X, Y, Z])
+                pB = c2b(pC)
+                pB[0] += OFFSET_X_MM
+                pB[1] += OFFSET_Y_MM
+                pB[2] = FIXED_PICK_Z
+
+                print(f"Target {i} (base mm): {pB.round(1)}")
+
+                if DRY_RUN:
+                    print("Dry run; skipping motion.")
+                    continue
+
+                ap = pB.copy()
+                ap[2] += APPROACH_Z
+                re = pB.copy()
+                re[2] += RETRACT_Z
+
+                move_lin_mm(arm, ap)
+                move_lin_mm(arm, pB)
+                close_until_force(arm)
+                move_lin_mm(arm, re)
+                move_lin_mm(arm, PLACE_POS_MM + np.array([0, 0, APPROACH_Z]))
+                move_lin_mm(arm, PLACE_POS_MM)
+                gripper(arm, GRIP_OPEN)
+                move_lin_mm(arm, PLACE_POS_MM + np.array([0, 0, RETRACT_Z]))
+                print(f"Fruit {i} placed in bowl.")
+                time.sleep(1.0)
+
+finally:
+    stop_fsr_reader(ser)
+    zed.close()
+    cv2.destroyAllWindows()
+    print("Program finished.")

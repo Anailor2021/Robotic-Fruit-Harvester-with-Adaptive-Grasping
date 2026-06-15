@@ -1,0 +1,21 @@
+# Always run after TWC/TBW updates to multiply matrices
+import numpy as np
+
+# TBW Matrix frame
+T_B_W = np.eye(4)
+
+np.save("T_B_W.npy", T_B_W)
+print("Created T_B_W.npy as identity transform.")
+
+# Load Saves
+T_B_W = np.load("T_B_W.npy")   # world to base
+T_W_C = np.load("T_W_C.npy")   # camera to world
+
+# Matrix multiplication Camera to base (TBC)
+T_B_C = T_B_W @ T_W_C
+
+np.save("T_B_C.npy", T_B_C)
+
+print("Saved T_B_C.npy\n")
+print("T_B_C (camera to base):")
+print(np.array_str(T_B_C, precision=4, suppress_small=True))

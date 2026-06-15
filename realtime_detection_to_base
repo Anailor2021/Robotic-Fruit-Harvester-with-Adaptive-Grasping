@@ -1,0 +1,182 @@
+import cv2
+import numpy as np
+import time
+import pyzed.sl as sl
+from pupil_apriltags import Detector
+from xarm.wrapper import XArmAPI
+
+# Settings
+ROBOT_IP = "192.168.1.221"
+TAG_SIZE_M = 0.06             # Tag edges in meters
+TARGET_TAG_ID = None          # None = auto mode
+APPROACH_Z = 120.0            # mm above target
+PICK_Z_OFFSET = 0.0           # mm offset for pick
+RETRACT_Z = 120.0
+SPEED = 100              # mm/s
+ACC = 500              # mm/s^2
+TCP_RPY = [180.0, 0.0, 0.0]
+DRY_RUN = False             # True = test mode no motion
+
+# Load transforms
+T_B_C = np.load("T_B_C.npy")  # Camera to base
+
+# Helpers
+def dehom(v4): return v4[:3] / v4[3]
+def c2b(pC): return dehom(T_B_C @ np.array([*pC, 1.0])) * 1000.0  # mm
+
+
+def connect_arm():
+    arm = XArmAPI(ROBOT_IP)
+    arm.clean_error()
+    arm.motion_enable(True)
+    arm.set_mode(0)
+    arm.set_state(0)
+    time.sleep(0.5)
+    return arm
+
+
+def move_lin_mm(arm, xyz_mm, rpy=TCP_RPY, speed=SPEED, acc=ACC, wait=True):
+    x, y, z = xyz_mm
+    rx, ry, rz = rpy
+    return arm.set_position(x=float(x), y=float(y), z=float(z),
+                            roll=float(rx), pitch=float(ry), yaw=float(rz),
+                            speed=float(speed), mvacc=float(acc), wait=wait)
+
+
+def plan_pick(pick_mm):
+    ap = pick_mm.copy()
+    ap[2] += APPROACH_Z
+    pk = pick_mm.copy()
+    pk[2] += PICK_Z_OFFSET
+    re = pick_mm.copy()
+    re[2] += RETRACT_Z
+    return ap, pk, re
+
+
+def draw_tag(frame, tag, pB):
+    for i in range(4):
+        p1 = tuple(map(int, tag.corners[i - 1]))
+        p2 = tuple(map(int, tag.corners[i]))
+        cv2.line(frame, p1, p2, (0, 255, 0), 2)
+    cX, cY = map(int, tag.center)
+    cv2.circle(frame, (cX, cY), 4, (0, 0, 255), -1)
+    txt = f"ID{tag.tag_id}  B(mm):[{pB[0]:.1f},{pB[1]:.1f},{pB[2]:.1f}]"
+    cv2.putText(frame, txt, (cX - 120, cY - 25),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 2)
+
+
+# Initialize ZED
+zed = sl.Camera()
+init = sl.InitParameters()
+init.camera_resolution = sl.RESOLUTION.HD720
+init.depth_mode = sl.DEPTH_MODE.NONE
+init.coordinate_units = sl.UNIT.METER
+init.camera_disable_self_calib = True
+init.camera_image_flip = sl.FLIP_MODE.OFF
+if zed.open(init) != sl.ERROR_CODE.SUCCESS:
+    raise SystemExit("Failed to open ZED camera")
+
+runtime = sl.RuntimeParameters()
+img = sl.Mat()
+
+# Intrinsics
+cam = zed.get_camera_information().camera_configuration.calibration_parameters.left_cam
+fx, fy, cx, cy = cam.fx, cam.fy, cam.cx, cam.cy
+
+# AprilTag detector
+det = Detector(families='tag36h11')
+
+# Connect robot
+arm = None
+if not DRY_RUN:
+    arm = connect_arm()
+
+print("\nControls:")
+print(" q = Quit")
+print(" n = Auto-select nearest tag")
+print(" 0–9 = Switch to tag ID")
+print(" m = Move (approach, retract)")
+print(" p = Pick (approach, pick, retract)\n")
+
+current = None
+while True:
+    if zed.grab(runtime) != sl.ERROR_CODE.SUCCESS:
+        continue
+
+    # Get image
+    zed.retrieve_image(img, sl.VIEW.LEFT_UNRECTIFIED, sl.MEM.CPU)
+    frame = np.array(img.get_data(), copy=True)
+
+    # Drop alpha
+    if frame.shape[2] == 4:
+        frame = frame[:, :, :3].copy()
+
+    # Detect tags on grayscale
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    # Detect AprilTags
+    tags = det.detect(gray, estimate_tag_pose=True,
+                      camera_params=[fx, fy, cx, cy],
+                      tag_size=TAG_SIZE_M)
+
+    targets = []
+    for tag in tags:
+        pC = np.array(tag.pose_t).flatten()
+        if np.any(np.isnan(pC)):
+            continue
+        pB = c2b(pC)
+        draw_tag(frame, tag, pB)
+        d2center = (tag.center[0] - cx)**2 + (tag.center[1] - cy)**2
+        targets.append((tag.tag_id, d2center, pB, tag.center, pC))
+
+    # Select target
+    if targets:
+        if TARGET_TAG_ID is not None:
+            chosen = next(
+                (t for t in targets if t[0] == TARGET_TAG_ID), targets[0])
+        else:
+            chosen = min(targets, key=lambda t: t[1])
+
+        current = chosen
+        _, _, pB, ctr, _ = current
+        cX, cY = int(ctr[0]), int(ctr[1])
+        cv2.circle(frame, (cX, cY), 10, (0, 165, 255), 2)
+        cv2.putText(frame, "TARGET", (cX - 35, cY - 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
+        print(f"TARGET TagID={chosen[0]}  Base(mm)={pB.round(1)}", end="\r")
+
+    # Display feed
+    cv2.imshow("ZED Original Color + Tags", frame)
+    key = cv2.waitKey(1) & 0xFF
+
+    # Quit key
+    if key == ord('q'):
+        break
+
+    # Tag Selection
+    if key in range(ord('0'), ord('9') + 1):
+        TARGET_TAG_ID = int(chr(key))
+        print(f"\nSwitched target to Tag ID {TARGET_TAG_ID}")
+    if key == ord('n'):
+        TARGET_TAG_ID = None
+        print("\nAuto-select mode re-enabled")
+
+    # Motion Command keys
+    if key in (ord('m'), ord('p')) and current is not None:
+        pB = current[2]
+        ap, pk, re = plan_pick(pB)
+        print(f"\nCommand '{chr(key)}'  Target (base mm): {pB.round(1)}")
+
+        if DRY_RUN:
+            print("Dry run only: no robot motion.")
+        else:
+            move_lin_mm(arm, ap)
+            if key == ord('p'):
+                move_lin_mm(arm, pk)
+                print("Gripper close() placeholder")
+            move_lin_mm(arm, re)
+            if key == ord('p'):
+                print("Gripper open() placeholder")
+
+zed.close()
+cv2.destroyAllWindows()

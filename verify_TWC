@@ -1,0 +1,85 @@
+import cv2
+import numpy as np
+import pyzed.sl as sl
+from pupil_apriltags import Detector
+
+# Load calibrated transform
+T_W_C = np.load("T_W_C.npy")
+
+# Known tag centers from world frame in mm
+tag_centers_mm = {
+    0: (290.5,   42.6,  -81.2),
+    1: (443.4,   47.5,  -78.5),
+    2: (611.1,   49.3,  -74.4),
+    4: (613.0, -132.9,  -71.0),
+    5: (453.9, -126.1,  -78.2),
+    3: (292.6, -117.7,  -81.3),
+}
+
+# Initialize ZED camera
+zed = sl.Camera()
+init = sl.InitParameters()
+init.camera_resolution = sl.RESOLUTION.HD720
+init.depth_mode = sl.DEPTH_MODE.PERFORMANCE
+init.coordinate_units = sl.UNIT.METER
+
+if zed.open(init) != sl.ERROR_CODE.SUCCESS:
+    raise RuntimeError("Failed to open ZED")
+
+runtime = sl.RuntimeParameters()
+img = sl.Mat()
+
+if zed.grab(runtime) != sl.ERROR_CODE.SUCCESS:
+    raise RuntimeError("ZED grab failed")
+
+zed.retrieve_image(img, sl.VIEW.LEFT)
+gray = cv2.cvtColor(img.get_data(), cv2.COLOR_BGRA2GRAY)
+
+depth = sl.Mat()
+zed.retrieve_measure(depth, sl.MEASURE.DEPTH)
+
+# Detect tags in image
+detector = Detector(families="tag36h11", nthreads=4)
+detections = detector.detect(gray, estimate_tag_pose=False)
+print(f"Detected {len(detections)} tags")
+
+# Get intrinsics
+cam = zed.get_camera_information().camera_configuration.calibration_parameters.left_cam
+fx, fy, cx, cy = cam.fx, cam.fy, cam.cx, cam.cy
+
+# Compare each tag's measured vs expected position
+errs = []
+for d in detections:
+    tid = int(d.tag_id)
+    if tid not in tag_centers_mm:
+        continue
+
+    u, v = map(int, d.center)
+    z_val = depth.get_value(u, v)[1]
+    if not np.isfinite(z_val) or z_val <= 0:
+        continue
+
+    # Pixel to camera coordinates
+    x = (u - cx) * z_val / fx
+    y = (v - cy) * z_val / fy
+    p_C = np.array([x, y, z_val, 1.0])
+
+    # Transform to world base
+    p_W = T_W_C @ p_C
+    measured_mm = p_W[:3] * 1000.0
+    true_mm = np.array(tag_centers_mm[tid])
+
+    diff = measured_mm - true_mm
+    err = np.linalg.norm(diff)
+    errs.append(err)
+
+    print(
+        f"Tag {tid:>2}: Δx={diff[0]:7.1f}  Δy={diff[1]:7.1f}  Δz={diff[2]:7.1f}  |  total={err:7.2f} mm")
+
+if errs:
+    rms = np.sqrt(np.mean(np.square(errs)))
+    print(f"\nOverall RMS verification error: {rms:.2f} mm")
+else:
+    print("No matching tags found.")
+
+zed.close()
